@@ -11,6 +11,9 @@ const CATEGORY_EMOJIS = {
   hockey: '🏒',
   soccer: '⚽',
   mls: '⚽',
+  'world cup': '🏆',
+  worldcup: '🏆',
+  fifwc: '🏆',
   tennis: '🎾',
   golf: '⛳',
   mma: '🥊',
@@ -68,30 +71,29 @@ function esc(text = '') {
     .replace(/>/g, '&gt;');
 }
 
-function formatMarket(market, totalTraders = 100) {
-  const odds = toAmericanOdds(market.currentPrice);
-  const price = Number(market.currentPrice * 100).toFixed(1);
-  const avgSize = `$${Number(market.avgPositionSize).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
-  const change = changeLabel(market.positionChangePct);
-  const slug = market.slug || market.conditionId;
+function formatMarket(market) {
+  const odds       = toAmericanOdds(market.currentPrice);
+  const price      = Number(market.currentPrice * 100).toFixed(1);
+  const avgSize    = `$${Number(market.avgPositionSize).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+  const change     = changeLabel(market.positionChangePct);
+  const appSlug    = market.slug || market.conditionId;
+  const webSlug    = market.eventSlug || market.slug || market.conditionId;
 
   return [
     `📌 <b>${esc(market.question)}</b>`,
-    `👥 <b>${market.traderCount}</b> of ${totalTraders} top traders`,
+    `👥 <b>${market.traderCount}</b> of 100 top traders  |  avg position: <b>${avgSize}</b>  (${change})`,
     `📊 Holding: <b>${esc(market.outcome)}</b>  |  Price: ${price}¢  |  Odds: <b>${odds}</b>`,
-    `💵 Avg position: <b>${avgSize}</b>  (${change})`,
-    `🔗 <a href="polymarket://market/${slug}">Open in App</a>  ·  <a href="https://polymarket.com/event/${slug}">View on Web</a>`,
+    `🔗 <a href="polymarket://market/${appSlug}">Open in App</a>  ·  <a href="https://polymarket.com/event/${webSlug}">View on Web</a>`,
   ].join('\n');
 }
 
 // Main export — takes array of market objects from getFilteredMarkets()
-// totalTraders should match the leaderboard size used (default 100)
-export function formatMarketsMessage(markets = [], totalTraders = 100) {
+export function formatMarketsMessage(markets = []) {
   if (markets.length === 0) {
     return '📭 <i>No markets currently match the filter criteria.</i>';
   }
 
-  // Group by category, preserving insertion order (already sorted by traderCount)
+  // Group by category, preserving sort order (already sorted by volume24h desc)
   const groups = new Map();
   for (const market of markets) {
     const cat = market.category?.trim() || 'Other';
@@ -104,7 +106,7 @@ export function formatMarketsMessage(markets = [], totalTraders = 100) {
   for (const [category, categoryMarkets] of groups) {
     const emoji = categoryEmoji(category);
     const header = `${emoji} <b>${esc(category.toUpperCase())}</b>`;
-    const body = categoryMarkets.map((m) => formatMarket(m, totalTraders)).join('\n\n');
+    const body = categoryMarkets.map((m) => formatMarket(m)).join('\n\n');
     sections.push(`${header}\n\n${body}`);
   }
 
