@@ -1,0 +1,203 @@
+import TelegramBot from 'node-telegram-bot-api';
+import cron from 'node-cron';
+import dotenv from 'dotenv';
+import { getFilteredMarkets } from './polymarket.js';
+import { formatMarketsMessage } from './formatter.js';
+
+dotenv.config();
+
+const { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } = process.env;
+
+if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+  console.error('Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in .env');
+  process.exit(1);
+}
+
+const ALLOWED_CHAT_ID = String(TELEGRAM_CHAT_ID);
+const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
+
+// category string passed to getFilteredMarkets(); null = all markets
+const COMMAND_CATEGORY = {
+  nfl:      'nfl',
+  nba:      'nba',
+  mlb:      'mlb',
+  nhl:      'nhl',
+  golf:     'golf',
+  tennis:   'tennis',
+  worldcup: 'world cup',
+  cfb:      'college football',
+  cbb:      'college basketball',
+  other:    'other',
+  all:      null,
+};
+
+// Plain-text triggers → command key
+const TEXT_TRIGGERS = [
+  { re: /\bnfl\b/i,                           key: 'nfl' },
+  { re: /\bnba\b/i,                           key: 'nba' },
+  { re: /\bmlb\b/i,                           key: 'mlb' },
+  { re: /\bnhl\b/i,                           key: 'nhl' },
+  { re: /\bgolf\b/i,                          key: 'golf' },
+  { re: /\btennis\b/i,                        key: 'tennis' },
+  { re: /\bworld[\s-]?cup\b/i,               key: 'worldcup' },
+  { re: /\bcollege[\s-]?football\b/i,        key: 'cfb' },
+  { re: /\bcollege[\s-]?basketball\b|\bncaab\b/i, key: 'cbb' },
+  { re: /\bpolitics\b|\bweather\b|\bculture\b/i, key: 'other' },
+];
+
+const HELP_TEXT = `\
+🤖 <b>Polymarket Tracker Bot</b>
+
+Surfaces markets where <b>3+ of the top 100 traders</b> hold the same position, \
+price ≤ 0.70 (70¢), and the market is still open.
+
+<b>Sport commands</b>
+/nfl — NFL
+/nba — NBA
+/mlb — MLB
+/nhl — NHL
+/golf — Golf
+/tennis — Tennis
+/worldcup — World Cup / Soccer
+/cfb — College Football (NCAAFB)
+/cbb — College Basketball (NCAAB)
+/other — Politics, Weather &amp; Culture
+/all — Every category
+
+<b>Tip:</b> You can also just type <b>nfl</b>, <b>nba</b>, <b>world cup</b>, <b>politics</b>, etc.
+
+Auto-scan runs every <b>4 hours</b> and alerts you when new markets appear.`;
+
+// ── Telegram helpers ─────────────────────────────────────────────────────────
+
+const SEND_OPTS = { parse_mode: 'HTML', disable_web_page_preview: true };
+const MAX_LEN = 4096;
+
+// Telegram caps messages at 4096 chars; split on double newline if needed
+async function sendLong(chatId, text, opts = SEND_OPTS) {
+  if (text.length <= MAX_LEN) {
+    return bot.sendMessage(chatId, text, opts);
+  }
+  const chunks = [];
+  let current = '';
+  for (const block of text.split('\n\n')) {
+    if ((current + block).length > MAX_LEN - 2) {
+      if (current) chunks.push(current.trim());
+      current = block;
+    } else {
+      current += (current ? '\n\n' : '') + block;
+    }
+  }
+  if (current) chunks.push(current.trim());
+  for (const chunk of chunks) {
+    await bot.sendMessage(chatId, chunk, opts);
+  }
+}
+
+// ── Core fetch-and-send logic ─────────────────────────────────────────────────
+
+async function fetchAndSend(chatId, categoryKey) {
+  const category = COMMAND_CATEGORY[categoryKey] ?? null;
+  const label = categoryKey.toUpperCase();
+
+  await bot.sendMessage(chatId, `🔍 Scanning Polymarket${category ? ` — ${label}` : ' (all markets)'}…`);
+
+  let markets;
+  try {
+    markets = await getFilteredMarkets(category);
+  } catch (err) {
+    console.error(`[bot] fetch error [${label}]:`, err.message);
+    await bot.sendMessage(chatId, '⚠️ Polymarket API is unavailable, try again in a few minutes.');
+    return [];
+  }
+
+  if (!markets.length) {
+    await bot.sendMessage(chatId, '📭 No markets match your filters right now.');
+    return [];
+  }
+
+  await sendLong(chatId, formatMarketsMessage(markets));
+  return markets;
+}
+
+// ── Guard: ignore messages from outside the allowed chat ──────────────────────
+
+function fromAllowedChat(msg) {
+  return String(msg.chat.id) === ALLOWED_CHAT_ID;
+}
+
+// ── Command handlers ──────────────────────────────────────────────────────────
+
+bot.onText(/^\/(?:start|help)$/i, (msg) => {
+  if (!fromAllowedChat(msg)) return;
+  bot.sendMessage(msg.chat.id, HELP_TEXT, SEND_OPTS);
+});
+
+for (const key of Object.keys(COMMAND_CATEGORY)) {
+  bot.onText(new RegExp(`^\\/${key}$`, 'i'), async (msg) => {
+    if (!fromAllowedChat(msg)) return;
+    await fetchAndSend(msg.chat.id, key);
+  });
+}
+
+// Plain-text trigger matching (non-command messages)
+bot.on('message', async (msg) => {
+  if (!fromAllowedChat(msg)) return;
+  const text = msg.text ?? '';
+  if (text.startsWith('/') || !text.trim()) return;
+
+  for (const { re, key } of TEXT_TRIGGERS) {
+    if (re.test(text)) {
+      await fetchAndSend(msg.chat.id, key);
+      return;
+    }
+  }
+});
+
+// ── Cron: scan every 4 hours, alert only on new markets ──────────────────────
+
+// conditionId:outcome keys seen in previous cron run
+const seenKeys = new Set();
+let cronInitialized = false;
+
+cron.schedule('0 */4 * * *', async () => {
+  console.log('[cron] Starting scheduled scan…');
+
+  let markets;
+  try {
+    markets = await getFilteredMarkets(null);
+  } catch (err) {
+    console.error('[cron] fetch error:', err.message);
+    return;
+  }
+
+  const currentKeys = new Set(markets.map((m) => `${m.conditionId}:${m.outcome}`));
+
+  if (!cronInitialized) {
+    // First run: establish baseline silently so only genuinely new markets
+    // trigger alerts on future runs
+    currentKeys.forEach((k) => seenKeys.add(k));
+    cronInitialized = true;
+    console.log(`[cron] Baseline set — ${seenKeys.size} markets indexed.`);
+    return;
+  }
+
+  const newMarkets = markets.filter((m) => !seenKeys.has(`${m.conditionId}:${m.outcome}`));
+  currentKeys.forEach((k) => seenKeys.add(k));
+
+  if (!newMarkets.length) {
+    console.log('[cron] No new markets.');
+    return;
+  }
+
+  console.log(`[cron] ${newMarkets.length} new markets — sending alert.`);
+
+  const header = `🤖 <b>Scheduled Scan — ${newMarkets.length} new market${newMarkets.length > 1 ? 's' : ''} detected</b>\n`;
+  await sendLong(ALLOWED_CHAT_ID, header + formatMarketsMessage(newMarkets));
+});
+
+// ── Startup ───────────────────────────────────────────────────────────────────
+
+bot.on('polling_error', (err) => console.error('[polling]', err.message));
+
+console.log(`[bot] Running — listening for chat ID ${ALLOWED_CHAT_ID}`);
