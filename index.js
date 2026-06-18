@@ -18,7 +18,9 @@ const ALLOWED_CHAT_ID = String(TELEGRAM_CHAT_ID);
 const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
 
 // category string passed to getFilteredMarkets(); null = all markets
+// '__sports__' is a special sentinel handled in fetchAndSend
 const COMMAND_CATEGORY = {
+  sports:   '__sports__',
   nfl:      'nfl',
   nba:      'nba',
   mlb:      'mlb',
@@ -32,6 +34,13 @@ const COMMAND_CATEGORY = {
   all:      null,
 };
 
+// Categories considered "sports" for the /sports command
+const SPORTS_CATEGORIES = new Set([
+  'nfl', 'nba', 'mlb', 'nhl', 'worldcup', 'soccer',
+  'golf', 'tennis', 'mma', 'ncaa',
+  'college football', 'college basketball',
+]);
+
 // Plain-text triggers → command key
 const TEXT_TRIGGERS = [
   { re: /\bnfl\b/i,                                  key: 'nfl' },
@@ -44,6 +53,7 @@ const TEXT_TRIGGERS = [
   { re: /\bcollege[\s-]?football\b/i,               key: 'cfb' },
   { re: /\bcollege[\s-]?basketball\b|\bncaab\b/i,   key: 'cbb' },
   { re: /\bpolitics\b|\bweather\b|\bculture\b/i,    key: 'other' },
+  { re: /\bsports\b/i,                              key: 'sports' },
 ];
 
 const HELP_TEXT = `\
@@ -63,7 +73,8 @@ price ≤ 0.70 (70¢), and the market is still open.
 /cfb — College Football (NCAAFB)
 /cbb — College Basketball (NCAAB)
 /other — Politics, Weather &amp; Culture
-/all — Every category
+/sports — All sports (NFL, NBA, MLB, NHL, Golf, Tennis, World Cup, College)
+/all — Every category (including politics, crypto, etc.)
 
 <b>Utility</b>
 /reset — Clear alert history so all markets can be re-sent
@@ -116,12 +127,17 @@ function deduplicateByConditionId(markets) {
 async function fetchAndSend(chatId, categoryKey) {
   const category = COMMAND_CATEGORY[categoryKey] ?? null;
   const label    = categoryKey.toUpperCase();
+  const isSports = category === '__sports__';
 
-  await bot.sendMessage(chatId, `🔍 Scanning Polymarket${category ? ` — ${label}` : ' (all markets)'}…`);
+  await bot.sendMessage(chatId, `🔍 Scanning Polymarket${isSports ? ' — SPORTS' : category ? ` — ${label}` : ' (all markets)'}…`);
 
   let markets;
   try {
-    markets = await getFilteredMarkets(category);
+    // /sports fetches everything then filters client-side to sports categories only
+    markets = await getFilteredMarkets(isSports ? null : category);
+    if (isSports) {
+      markets = markets.filter((m) => SPORTS_CATEGORIES.has(m.category));
+    }
   } catch (err) {
     console.error(`[bot] fetch error [${label}]:`, err.message);
     await bot.sendMessage(chatId, '⚠️ Polymarket API is unavailable, try again in a few minutes.');
