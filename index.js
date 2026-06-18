@@ -3,6 +3,7 @@ import cron from 'node-cron';
 import dotenv from 'dotenv';
 import { getFilteredMarkets } from './polymarket.js';
 import { formatMarketsMessage } from './formatter.js';
+import { purgeExpired, filterUnseen, markSeen, reset as resetSeen } from './seen-markets.js';
 
 dotenv.config();
 
@@ -33,16 +34,16 @@ const COMMAND_CATEGORY = {
 
 // Plain-text triggers → command key
 const TEXT_TRIGGERS = [
-  { re: /\bnfl\b/i,                           key: 'nfl' },
-  { re: /\bnba\b/i,                           key: 'nba' },
-  { re: /\bmlb\b/i,                           key: 'mlb' },
-  { re: /\bnhl\b/i,                           key: 'nhl' },
-  { re: /\bgolf\b/i,                          key: 'golf' },
-  { re: /\btennis\b/i,                        key: 'tennis' },
-  { re: /\bworld[\s-]?cup\b/i,               key: 'worldcup' },
-  { re: /\bcollege[\s-]?football\b/i,        key: 'cfb' },
-  { re: /\bcollege[\s-]?basketball\b|\bncaab\b/i, key: 'cbb' },
-  { re: /\bpolitics\b|\bweather\b|\bculture\b/i, key: 'other' },
+  { re: /\bnfl\b/i,                                  key: 'nfl' },
+  { re: /\bnba\b/i,                                  key: 'nba' },
+  { re: /\bmlb\b/i,                                  key: 'mlb' },
+  { re: /\bnhl\b/i,                                  key: 'nhl' },
+  { re: /\bgolf\b/i,                                 key: 'golf' },
+  { re: /\btennis\b/i,                               key: 'tennis' },
+  { re: /\bworld[\s-]?cup\b/i,                      key: 'worldcup' },
+  { re: /\bcollege[\s-]?football\b/i,               key: 'cfb' },
+  { re: /\bcollege[\s-]?basketball\b|\bncaab\b/i,   key: 'cbb' },
+  { re: /\bpolitics\b|\bweather\b|\bculture\b/i,    key: 'other' },
 ];
 
 const HELP_TEXT = `\
@@ -64,22 +65,25 @@ price ≤ 0.70 (70¢), and the market is still open.
 /other — Politics, Weather &amp; Culture
 /all — Every category
 
+<b>Utility</b>
+/reset — Clear alert history so all markets can be re-sent
+/help — Show this message
+
 <b>Tip:</b> You can also just type <b>nfl</b>, <b>nba</b>, <b>world cup</b>, <b>politics</b>, etc.
 
-Auto-scan runs every <b>4 hours</b> and alerts you when new markets appear.`;
+Auto-scan runs every <b>4 hours</b> and alerts you only when new markets appear.`;
 
-// ── Telegram helpers ─────────────────────────────────────────────────────────
+// ── Telegram helpers ──────────────────────────────────────────────────────────
 
 const SEND_OPTS = { parse_mode: 'HTML', disable_web_page_preview: true };
-const MAX_LEN = 4096;
+const MAX_LEN   = 4096;
 
-// Telegram caps messages at 4096 chars; split on double newline if needed
 async function sendLong(chatId, text, opts = SEND_OPTS) {
   if (text.length <= MAX_LEN) {
     return bot.sendMessage(chatId, text, opts);
   }
   const chunks = [];
-  let current = '';
+  let current  = '';
   for (const block of text.split('\n\n')) {
     if ((current + block).length > MAX_LEN - 2) {
       if (current) chunks.push(current.trim());
@@ -94,11 +98,24 @@ async function sendLong(chatId, text, opts = SEND_OPTS) {
   }
 }
 
+// ── Deduplication: one entry per conditionId, keep highest traderCount ────────
+
+function deduplicateByConditionId(markets) {
+  const map = new Map();
+  for (const m of markets) {
+    const existing = map.get(m.conditionId);
+    if (!existing || m.traderCount > existing.traderCount) {
+      map.set(m.conditionId, m);
+    }
+  }
+  return [...map.values()];
+}
+
 // ── Core fetch-and-send logic ─────────────────────────────────────────────────
 
 async function fetchAndSend(chatId, categoryKey) {
   const category = COMMAND_CATEGORY[categoryKey] ?? null;
-  const label = categoryKey.toUpperCase();
+  const label    = categoryKey.toUpperCase();
 
   await bot.sendMessage(chatId, `🔍 Scanning Polymarket${category ? ` — ${label}` : ' (all markets)'}…`);
 
@@ -108,19 +125,27 @@ async function fetchAndSend(chatId, categoryKey) {
   } catch (err) {
     console.error(`[bot] fetch error [${label}]:`, err.message);
     await bot.sendMessage(chatId, '⚠️ Polymarket API is unavailable, try again in a few minutes.');
-    return [];
+    return;
   }
 
-  if (!markets.length) {
-    await bot.sendMessage(chatId, '📭 No markets match your filters right now.');
-    return [];
+  // Step 4: deduplicate within this scan (one entry per conditionId)
+  markets = deduplicateByConditionId(markets);
+
+  // Step 2 & 5: remove markets already alerted in the last 24 hours
+  purgeExpired();
+  const fresh = filterUnseen(markets);
+
+  if (!fresh.length) {
+    await bot.sendMessage(chatId, '📭 No new markets since your last alert. Use /reset to re-send all.');
+    return;
   }
 
-  await sendLong(chatId, formatMarketsMessage(markets));
-  return markets;
+  // Send, then immediately mark as seen (Step 3)
+  await sendLong(chatId, formatMarketsMessage(fresh));
+  markSeen(fresh);
 }
 
-// ── Guard: ignore messages from outside the allowed chat ──────────────────────
+// ── Guard: ignore messages from outside the allowed chat ─────────────────────
 
 function fromAllowedChat(msg) {
   return String(msg.chat.id) === ALLOWED_CHAT_ID;
@@ -131,6 +156,13 @@ function fromAllowedChat(msg) {
 bot.onText(/^\/(?:start|help)$/i, (msg) => {
   if (!fromAllowedChat(msg)) return;
   bot.sendMessage(msg.chat.id, HELP_TEXT, SEND_OPTS);
+});
+
+// /reset — clear seen-markets.json
+bot.onText(/^\/reset$/i, (msg) => {
+  if (!fromAllowedChat(msg)) return;
+  resetSeen();
+  bot.sendMessage(msg.chat.id, '🔄 Alert history cleared. The next scan or command will re-send all matching markets.', SEND_OPTS);
 });
 
 for (const key of Object.keys(COMMAND_CATEGORY)) {
@@ -154,14 +186,12 @@ bot.on('message', async (msg) => {
   }
 });
 
-// ── Cron: scan every 4 hours, alert only on new markets ──────────────────────
-
-// conditionId:outcome keys seen in previous cron run
-const seenKeys = new Set();
-let cronInitialized = false;
+// ── Cron: scan every 4 hours, alert only on new unseen markets ───────────────
 
 cron.schedule('0 */4 * * *', async () => {
   console.log('[cron] Starting scheduled scan…');
+
+  purgeExpired();
 
   let markets;
   try {
@@ -171,33 +201,23 @@ cron.schedule('0 */4 * * *', async () => {
     return;
   }
 
-  const currentKeys = new Set(markets.map((m) => `${m.conditionId}:${m.outcome}`));
+  // Deduplicate then filter out already-seen markets
+  const fresh = filterUnseen(deduplicateByConditionId(markets));
 
-  if (!cronInitialized) {
-    // First run: establish baseline silently so only genuinely new markets
-    // trigger alerts on future runs
-    currentKeys.forEach((k) => seenKeys.add(k));
-    cronInitialized = true;
-    console.log(`[cron] Baseline set — ${seenKeys.size} markets indexed.`);
-    return;
-  }
-
-  const newMarkets = markets.filter((m) => !seenKeys.has(`${m.conditionId}:${m.outcome}`));
-  currentKeys.forEach((k) => seenKeys.add(k));
-
-  if (!newMarkets.length) {
+  if (!fresh.length) {
     console.log('[cron] No new markets.');
     return;
   }
 
-  console.log(`[cron] ${newMarkets.length} new markets — sending alert.`);
-
-  const header = `🤖 <b>Scheduled Scan — ${newMarkets.length} new market${newMarkets.length > 1 ? 's' : ''} detected</b>\n`;
-  await sendLong(ALLOWED_CHAT_ID, header + formatMarketsMessage(newMarkets));
+  console.log(`[cron] ${fresh.length} new markets — sending alert.`);
+  const header = `🤖 <b>Scheduled Scan — ${fresh.length} new market${fresh.length > 1 ? 's' : ''} detected</b>\n`;
+  await sendLong(ALLOWED_CHAT_ID, header + formatMarketsMessage(fresh));
+  markSeen(fresh);
 });
 
 // ── Startup ───────────────────────────────────────────────────────────────────
 
 bot.on('polling_error', (err) => console.error('[polling]', err.message));
 
+purgeExpired(); // clean stale entries on startup
 console.log(`[bot] Running — listening for chat ID ${ALLOWED_CHAT_ID}`);
