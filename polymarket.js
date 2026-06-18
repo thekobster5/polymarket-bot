@@ -1,248 +1,269 @@
-import axios from 'axios';
 import dotenv from 'dotenv';
-
 dotenv.config();
 
-const DATA_API     = 'https://data-api.polymarket.com';
-const GAMMA_API    = 'https://gamma-api.polymarket.com';
 const LEADERBOARD_URL = 'https://polymarket.com/leaderboard';
+const DATA_API        = 'https://data-api.polymarket.com';
+const GAMMA_API       = 'https://gamma-api.polymarket.com';
 
-const DELAY = 500; // ms between every API call
+const DELAY_MS    = 300;
+const NOW_UNIX    = () => Math.floor(Date.now() / 1000);
+const sleep       = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const http  = axios.create({ timeout: 15000 });
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-// ── Step 1: leaderboard wallets ───────────────────────────────────────────────
-
-async function fetchLeaderboardWallets() {
-  // Try Gamma API first
-  try {
-    const res  = await http.get(`${GAMMA_API}/leaderboard`, {
-      params: { window: 'monthly', sort: 'profit', limit: 100 },
-    });
-    const list = Array.isArray(res.data) ? res.data : res.data?.value ?? res.data?.data ?? [];
-    const addrs = list.map((t) => t.proxyWallet ?? t.address ?? t.wallet).filter(Boolean);
-    if (addrs.length > 0) {
-      console.log(`[polymarket] ${addrs.length} wallets from Gamma leaderboard`);
-      return addrs;
-    }
-  } catch { /* fall through to scrape */ }
-
-  // Fallback: scrape the leaderboard page and extract 0x addresses
-  await sleep(DELAY);
-  const res  = await http.get(LEADERBOARD_URL, {
+async function get(url) {
+  const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
   });
-  const html    = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-  const matches = [...html.matchAll(/0x[0-9a-fA-F]{40}/g)].map((m) => m[0].toLowerCase());
-  const unique  = [...new Set(matches)].slice(0, 100);
-  console.log(`[polymarket] ${unique.length} wallets scraped from leaderboard page`);
-  return unique;
+  if (!res.ok) throw new Error(`HTTP ${res.status} — ${url}`);
+  return res.json();
 }
-
-// ── Steps 3 & 5: per-trader API calls ────────────────────────────────────────
-
-async function fetchActivity(address) {
-  const res  = await http.get(`${DATA_API}/activity`, {
-    params: { user: address, limit: 500, sortBy: 'TIMESTAMP' },
-  });
-  const data = res.data;
-  return Array.isArray(data) ? data : data?.value ?? [];
-}
-
-async function fetchPositions(address) {
-  const res  = await http.get(`${DATA_API}/positions`, {
-    params: { user: address, limit: 500 },
-  });
-  const data = res.data;
-  return Array.isArray(data) ? data : data?.value ?? [];
-}
-
-// ── Step 4 helpers ────────────────────────────────────────────────────────────
-
-const MS_30D = 30 * 24 * 60 * 60 * 1000;
-const MS_72H =  3 * 24 * 60 * 60 * 1000;
-
-// Activity timestamps are Unix seconds → convert to ms
-function toMs(ts) {
-  if (!ts) return 0;
-  return typeof ts === 'string' ? new Date(ts).getTime() : ts * 1000;
-}
-
-function traderQualifies(activity) {
-  const now    = Date.now();
-  const trades = activity.filter((a) => a.type === 'TRADE');
-  const in30d  = trades.filter((a) => now - toMs(a.timestamp) <= MS_30D);
-  const in72h  = trades.filter((a) => now - toMs(a.timestamp) <= MS_72H);
-  return in30d.length >= 20 && in72h.length >= 1;
-}
-
-// ── Category inference (Polymarket has no category field) ─────────────────────
-
-const CATEGORY_RULES = [
-  { cat: 'nfl',                keys: ['nfl', 'super bowl', 'nfc ', 'afc '] },
-  { cat: 'nba',                keys: ['nba', 'nba finals'] },
-  { cat: 'mlb',                keys: ['mlb', 'baseball', 'world series'] },
-  { cat: 'nhl',                keys: ['nhl', 'hockey', 'stanley cup'] },
-  { cat: 'college football',   keys: ['ncaaf', 'cfb', 'college football', 'ncaafb'] },
-  { cat: 'college basketball', keys: ['ncaab', 'march madness', 'college basketball'] },
-  { cat: 'world cup',          keys: ['world cup', 'fifa world cup', 'fifwc'] },
-  { cat: 'soccer',             keys: ['premier league', 'la liga', 'bundesliga', 'serie a',
-                                       'champions league', 'europa league', 'mls', 'copa',
-                                       'nations league', 'soccer'] },
-  { cat: 'golf',               keys: ['golf', 'pga', 'masters', 'open championship',
-                                       'ryder cup', 'lpga'] },
-  { cat: 'tennis',             keys: ['tennis', 'wimbledon', 'us open', 'australian open',
-                                       'french open', 'atp', 'wta', 'roland garros'] },
-  { cat: 'mma',                keys: ['ufc', 'mma', 'bellator', 'boxing'] },
-  { cat: 'politics',           keys: ['president', 'election', 'senate', 'congress', 'vote',
-                                       'democrat', 'republican', 'gop', 'ballot', 'governor',
-                                       'prime minister', 'parliament'] },
-  { cat: 'crypto',             keys: ['bitcoin', 'btc', 'ethereum', 'eth', 'crypto', 'solana',
-                                       'sol', 'doge', 'xrp', 'defi', 'nft'] },
-  { cat: 'finance',            keys: ['stock', 'fed rate', 'interest rate', 'gdp', 's&p',
-                                       'nasdaq', 'dow', 'inflation', 'recession', 'ipo'] },
-  { cat: 'entertainment',      keys: ['oscars', 'grammy', 'emmy', 'golden globe', 'box office',
-                                       'album', 'movie', 'netflix', 'spotify'] },
-];
 
 function inferCategory(question = '') {
-  const text = question.toLowerCase();
-  for (const { cat, keys } of CATEGORY_RULES) {
-    if (keys.some((k) => text.includes(k))) return cat;
-  }
+  const q = question.toLowerCase();
+  if (/\bnfl\b|super bowl|nfc |afc /.test(q))                                       return 'nfl';
+  if (/\bnba\b|nba finals/.test(q))                                                  return 'nba';
+  if (/\bmlb\b|baseball|world series/.test(q))                                       return 'mlb';
+  if (/\bnhl\b|hockey|stanley cup/.test(q))                                          return 'nhl';
+  if (/world cup|fifa world cup|fifwc/.test(q))                                      return 'worldcup';
+  if (/premier league|la liga|bundesliga|serie a|champions league|mls|\bsoccer\b/.test(q)) return 'soccer';
+  if (/\bgolf\b|\bpga\b|masters|ryder cup|open championship/.test(q))               return 'golf';
+  if (/\btennis\b|wimbledon|australian open|french open|roland garros|\batp\b|\bwta\b/.test(q)) return 'tennis';
+  if (/\bufc\b|\bmma\b|boxing/.test(q))                                              return 'mma';
+  if (/ncaa|college football|college basketball|march madness/.test(q))             return 'ncaa';
+  if (/president|election|senate|congress|\bvote\b|democrat|republican|\bgop\b/.test(q)) return 'politics';
+  if (/bitcoin|\bbtc\b|ethereum|\beth\b|\bcrypto\b|solana|\bsol\b/.test(q))         return 'crypto';
+  if (/stock|fed rate|interest rate|\bgdp\b|nasdaq|inflation|recession/.test(q))    return 'finance';
   return 'other';
 }
 
-// ── Main export ───────────────────────────────────────────────────────────────
+// ── Step 1: scrape leaderboard HTML for wallet addresses ──────────────────────
 
-export async function getFilteredMarkets(sportCategory = null) {
-  // Step 1
-  const wallets = await fetchLeaderboardWallets();
-  console.log(`[polymarket] Checking ${wallets.length} wallets for activity…`);
-  await sleep(DELAY);
+async function getTopTraderWallets() {
+  let html;
+  try {
+    const res = await fetch(LEADERBOARD_URL, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    });
+    html = await res.text();
+  } catch (err) {
+    throw new Error('Polymarket leaderboard unavailable, try again later.');
+  }
 
-  const qualifyingPositions = []; // { address, ...positionFields }
+  const matches = html.match(/0x[a-fA-F0-9]{40}/g) ?? [];
+  const unique  = [...new Set(matches.map((a) => a.toLowerCase()))].slice(0, 100);
+
+  if (unique.length === 0) {
+    throw new Error('Polymarket leaderboard unavailable, try again later.');
+  }
+
+  console.log(`[polymarket] ${unique.length} wallets scraped from leaderboard`);
+  return unique;
+}
+
+// ── Step 2: filter active traders by recent activity ─────────────────────────
+
+async function getActiveTraders(wallets) {
+  const CUTOFF_30D = NOW_UNIX() - 2592000; // 30 days in seconds
+  const CUTOFF_72H = NOW_UNIX() - 259200;  // 72 hours in seconds
+
+  const active = [];
 
   for (let i = 0; i < wallets.length; i++) {
-    const address = wallets[i];
+    const wallet = wallets[i];
+    await sleep(DELAY_MS);
 
-    // Step 3: fetch activity
     let activity;
     try {
-      activity = await fetchActivity(address);
-      await sleep(DELAY);
+      activity = await get(`${DATA_API}/activity?user=${wallet}&limit=500`);
+      if (!Array.isArray(activity)) activity = [];
     } catch (err) {
-      console.error(`[polymarket] activity error [${address}]: ${err.message}`);
-      await sleep(DELAY);
+      console.warn(`[polymarket] skip activity ${wallet}: ${err.message}`);
       continue;
     }
 
-    // Step 4: check qualifying criteria — skip positions fetch if not needed
-    if (!traderQualifies(activity)) continue;
+    const trades30d = activity.filter((a) => a.type === 'TRADE' && a.timestamp > CUTOFF_30D);
+    const trades72h = activity.filter((a) => a.type === 'TRADE' && a.timestamp > CUTOFF_72H);
 
-    console.log(`[polymarket] ✓ trader ${i + 1} qualifies: ${address}`);
+    if (trades30d.length >= 20 && trades72h.length >= 1) {
+      active.push(wallet);
+      console.log(`[polymarket] ✓ active trader ${active.length}: ${wallet} (${trades30d.length} trades/30d)`);
+    }
+  }
 
-    // Step 5: fetch positions
+  console.log(`[polymarket] ${active.length} / ${wallets.length} traders qualify`);
+  return active;
+}
+
+// ── Step 3: fetch open positions for qualifying traders ───────────────────────
+
+async function getAllPositions(wallets) {
+  const all = [];
+
+  for (const wallet of wallets) {
+    await sleep(DELAY_MS);
+
     let positions;
     try {
-      positions = await fetchPositions(address);
-      await sleep(DELAY);
+      positions = await get(`${DATA_API}/positions?user=${wallet}&limit=500`);
+      if (!Array.isArray(positions)) positions = [];
     } catch (err) {
-      console.error(`[polymarket] positions error [${address}]: ${err.message}`);
-      await sleep(DELAY);
+      console.warn(`[polymarket] skip positions ${wallet}: ${err.message}`);
       continue;
     }
 
     for (const pos of positions) {
       if (pos.conditionId && pos.outcome) {
-        qualifyingPositions.push({ address, ...pos });
+        all.push({ wallet, ...pos });
       }
     }
   }
 
-  console.log(`[polymarket] ${qualifyingPositions.length} positions from qualifying traders`);
+  console.log(`[polymarket] ${all.length} total open positions`);
+  return all;
+}
 
-  // Step 6: group by conditionId + outcome, keep 3+ traders on the same side
-  const marketMap = new Map();
+// ── Step 4: group positions and keep markets with 3+ traders on same side ────
 
-  for (const pos of qualifyingPositions) {
+function groupPositions(positions) {
+  const map = new Map();
+
+  for (const pos of positions) {
     const key = `${pos.conditionId}:${pos.outcome}`;
 
-    if (!marketMap.has(key)) {
-      marketMap.set(key, {
+    if (!map.has(key)) {
+      map.set(key, {
         conditionId: pos.conditionId,
-        question:    pos.title ?? '',
-        slug:        pos.slug ?? '',
-        eventSlug:   pos.eventSlug ?? pos.slug ?? '',
-        outcome:     pos.outcome,           // 'Yes' or 'No'
-        endDate:     pos.endDate ?? null,
+        outcome:     pos.outcome,
         traders:     [],
       });
     }
 
-    marketMap.get(key).traders.push({
-      address:      pos.address,
+    map.get(key).traders.push({
+      wallet:       pos.wallet,
       size:         parseFloat(pos.size         ?? 0),
-      avgPrice:     parseFloat(pos.avgPrice      ?? 0),
-      initialValue: parseFloat(pos.initialValue  ?? 0),
       currentValue: parseFloat(pos.currentValue  ?? 0),
       curPrice:     parseFloat(pos.curPrice      ?? 0),
     });
   }
 
-  const candidates = [...marketMap.values()].filter((m) => m.traders.length >= 3);
-  console.log(`[polymarket] ${candidates.length} markets with 3+ traders on same side`);
+  // Keep only groups where 3+ traders hold the same side
+  // and the position's current price is ≤ 0.70
+  return [...map.values()].filter((group) => {
+    if (group.traders.length < 3) return false;
+    const prices = group.traders.map((t) => t.curPrice).filter((p) => p > 0.02);
+    if (!prices.length) return false;
+    const avgPrice = prices.reduce((a, b) => a + b, 0) / prices.length;
+    return avgPrice <= 0.70;
+  });
+}
 
-  // Step 7: filter by price ≤ 0.70 and end_date in the future
+// ── Step 5: fetch market details and verify end date ─────────────────────────
+
+async function enrichWithMarketDetails(groups) {
   const now     = Date.now();
   const results = [];
 
-  for (const market of candidates) {
-    // End date check — positions use "YYYY-MM-DD" date-only strings
-    if (market.endDate) {
-      const suffix  = market.endDate.length === 10 ? 'T23:59:59Z' : '';
-      const endTime = new Date(market.endDate + suffix).getTime();
-      if (endTime <= now) continue;
+  for (const group of groups) {
+    await sleep(DELAY_MS);
+
+    let markets;
+    try {
+      markets = await get(`${GAMMA_API}/markets?conditionId=${group.conditionId}`);
+      if (!Array.isArray(markets)) markets = markets?.value ?? [];
+    } catch (err) {
+      console.warn(`[polymarket] skip market ${group.conditionId}: ${err.message}`);
+      continue;
     }
 
-    // Price: average curPrice across holders of this outcome
-    const prices       = market.traders.map((t) => t.curPrice).filter((p) => p > 0.02);
-    if (!prices.length) continue;
-    const currentPrice = prices.reduce((a, b) => a + b, 0) / prices.length;
-    if (currentPrice > 0.70) continue;
+    const market = markets[0];
+    if (!market) continue;
 
-    // Category filter
-    const category = inferCategory(market.question);
-    if (sportCategory && !category.toLowerCase().includes(sportCategory.toLowerCase())) continue;
+    // Check end date is in the future
+    const endDate  = market.endDate ?? market.end_date_iso ?? null;
+    if (endDate) {
+      const suffix  = endDate.length === 10 ? 'T23:59:59Z' : '';
+      if (new Date(endDate + suffix).getTime() <= now) continue;
+    }
 
-    // Aggregate stats
-    const avgPositionSize = market.traders.reduce((s, t) => s + t.currentValue, 0) / market.traders.length;
+    // Current price from market data (outcomePrices is a JSON string ["0.40","0.60"])
+    let price;
+    try {
+      const prices   = JSON.parse(market.outcomePrices ?? '[]').map(Number);
+      const outcomes = JSON.parse(market.outcomes      ?? '["Yes","No"]');
+      const idx      = outcomes.findIndex((o) => o === group.outcome);
+      price          = idx >= 0 ? prices[idx] : null;
+    } catch {
+      price = null;
+    }
 
-    const initVals  = market.traders.map((t) => t.initialValue).filter((v) => v > 0);
-    const currVals  = market.traders.map((t) => t.currentValue).filter((v) => v > 0);
-    const avgInit   = initVals.length ? initVals.reduce((a, b) => a + b, 0) / initVals.length : 0;
-    const avgCurr   = currVals.length ? currVals.reduce((a, b) => a + b, 0) / currVals.length : 0;
-    const positionChangePct = avgInit > 0
-      ? Number(((avgCurr - avgInit) / avgInit) * 100).toFixed(2)
-      : '0.00';
+    // Fall back to averaged curPrice from position data
+    if (price == null) {
+      const p = group.traders.map((t) => t.curPrice).filter((p) => p > 0.02);
+      price   = p.length ? p.reduce((a, b) => a + b, 0) / p.length : null;
+    }
+
+    if (price == null || price > 0.70) continue;
+
+    const slug    = market.slug ?? '';
+    const eventSlug = market.events?.[0]?.slug ?? slug;
+
+    // Average position value across traders holding this side
+    const avgPositionSize = group.traders.reduce((s, t) => s + t.currentValue, 0) / group.traders.length;
 
     results.push({
-      question:         market.question,
-      slug:             market.slug,
-      eventSlug:        market.eventSlug,
-      conditionId:      market.conditionId,
-      outcome:          market.outcome,
-      traderCount:      market.traders.length,
-      currentPrice,
-      avgPositionSize,  // avg current USD value of position
-      positionChangePct,
-      endDate:          market.endDate,
-      category,
+      question:        market.question ?? '',
+      traderCount:     group.traders.length,
+      outcome:         group.outcome,
+      avgPositionSize,
+      price,
+      slug,
+      eventSlug,
+      endDate:         endDate ?? '',
+      category:        inferCategory(market.question ?? ''),
     });
   }
 
+  return results;
+}
+
+// ── Main export ───────────────────────────────────────────────────────────────
+
+export async function getFilteredMarkets(categoryFilter = null) {
+  // Step 1
+  const wallets = await getTopTraderWallets();
+
+  // Step 2
+  const activeTraders = await getActiveTraders(wallets);
+  if (activeTraders.length === 0) {
+    console.log('[polymarket] No active traders found');
+    return [];
+  }
+
+  // Step 3
+  const positions = await getAllPositions(activeTraders);
+  if (positions.length === 0) {
+    console.log('[polymarket] No open positions found');
+    return [];
+  }
+
+  // Step 4
+  const groups = groupPositions(positions);
+  console.log(`[polymarket] ${groups.length} market groups with 3+ traders, price ≤ 0.70`);
+
+  // Step 5
+  let results = await enrichWithMarketDetails(groups);
+
+  // Apply category filter if provided
+  if (categoryFilter) {
+    results = results.filter((m) =>
+      m.category.toLowerCase().includes(categoryFilter.toLowerCase())
+    );
+  }
+
+  // Sort by trader count descending
   results.sort((a, b) => b.traderCount - a.traderCount);
-  console.log(`[polymarket] ${results.length} markets pass all filters`);
+
+  console.log(`[polymarket] ${results.length} markets returned`);
   return results;
 }
