@@ -81,7 +81,9 @@ leaderboards hold the same position, price ≤ 0.70 (70¢), and the market is st
 
 <b>Tip:</b> You can also just type <b>nfl</b>, <b>nba</b>, <b>world cup</b>, etc.
 
-Auto-scan runs every <b>4 hours</b> and alerts you only when new markets appear.`;
+Auto-scan runs every <b>4 hours</b> and alerts you only when new markets appear.
+
+<b>Filters applied:</b> 3+ top traders on same side · odds -200 or longer · resolves within 30 days (no season-long futures)`;
 
 // ── Telegram helpers ──────────────────────────────────────────────────────────
 

@@ -25,6 +25,10 @@ const GAMMA_LOOKUP_CAP  = 100;
 // Hard wall on total scan time. Returns [] if exceeded rather than hanging.
 const SCAN_TIMEOUT_MS = 45_000;
 
+// Horizon filter: skip markets resolving more than this many days from now.
+// Filters out season-long futures like "Super Bowl winner" while keeping this week's games.
+const MAX_DAYS_UNTIL_RESOLUTION = 30;
+
 const NOW_UNIX = () => Math.floor(Date.now() / 1000);
 const sleep    = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -242,10 +246,13 @@ async function enrichWithMarketDetails(groups, sportsOnly = true) {
     const category = inferCategory(question);
     if (sportsOnly && !SPORTS_CATEGORIES.has(category)) continue;
 
-    // End-date check using position data
+    // End-date check: must be in the future AND within MAX_DAYS_UNTIL_RESOLUTION days
     if (endDate) {
-      const suffix = endDate.length === 10 ? 'T23:59:59Z' : '';
-      if (new Date(endDate + suffix).getTime() <= now) continue;
+      const suffix  = endDate.length === 10 ? 'T23:59:59Z' : '';
+      const endMs   = new Date(endDate + suffix).getTime();
+      const daysOut = (endMs - now) / 86_400_000;
+      if (endMs <= now) continue;                          // already resolved
+      if (daysOut > MAX_DAYS_UNTIL_RESOLUTION) continue;  // too far out (futures)
     }
 
     // Price from position curPrice (already pre-filtered in groupPositions)
