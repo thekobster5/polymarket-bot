@@ -9,6 +9,12 @@ const DELAY_MS = 300;
 const NOW_UNIX = () => Math.floor(Date.now() / 1000);
 const sleep    = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Odds filter: skip markets where the favorite is stronger than this threshold.
+// -200 → implied probability 200/(200+100) = 0.6667.
+// Raise toward 0 to allow heavier favorites; lower toward -100 for longer odds only.
+const MAX_FAVORITE_ODDS = -200;
+const MAX_PRICE = Math.abs(MAX_FAVORITE_ODDS) / (Math.abs(MAX_FAVORITE_ODDS) + 100);
+
 const SPORTS_CATEGORIES = new Set([
   'nfl', 'nba', 'mlb', 'nhl', 'worldcup', 'soccer',
   'golf', 'tennis', 'mma', 'ncaa',
@@ -178,7 +184,7 @@ function groupPositions(positions) {
     const prices = group.traders.map((t) => t.curPrice).filter((p) => p > 0.02);
     if (!prices.length) return false;
     const avg = prices.reduce((a, b) => a + b, 0) / prices.length;
-    return avg <= 0.70;
+    return avg <= MAX_PRICE;
   });
 }
 
@@ -229,7 +235,7 @@ async function enrichWithMarketDetails(groups, sportsOnly = true) {
       price   = p.length ? p.reduce((a, b) => a + b, 0) / p.length : null;
     }
 
-    if (price == null || price > 0.70) continue;
+    if (price == null || price > MAX_PRICE) continue;
 
     // Exact source breakdown so formatter can compute exclusive counts correctly
     const weeklyCount  = group.traders.filter(t => t.isWeekly).length;
@@ -284,7 +290,7 @@ export async function getFilteredMarkets(
   }
 
   const groups = groupPositions(positions);
-  console.log(`[polymarket] ${groups.length} market groups with 3+ traders, price ≤ 0.70`);
+  console.log(`[polymarket] ${groups.length} market groups with 3+ traders, price ≤ ${MAX_PRICE.toFixed(4)} (odds ${MAX_FAVORITE_ODDS})`);
 
   let results = await enrichWithMarketDetails(groups, sportsOnly);
 
