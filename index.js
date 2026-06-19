@@ -59,8 +59,8 @@ const TEXT_TRIGGERS = [
 const HELP_TEXT = `\
 🤖 <b>Polymarket Tracker Bot</b>
 
-Surfaces markets where <b>3+ of the top 100 traders</b> hold the same position, \
-price ≤ 0.70 (70¢), and the market is still open.
+Surfaces markets where <b>3+ traders</b> from the combined weekly + monthly \
+leaderboards hold the same position, price ≤ 0.70 (70¢), and the market is still open.
 
 <b>Sport commands</b>
 /nfl — NFL
@@ -72,15 +72,14 @@ price ≤ 0.70 (70¢), and the market is still open.
 /worldcup — World Cup / Soccer
 /cfb — College Football (NCAAFB)
 /cbb — College Basketball (NCAAB)
-/other — Politics, Weather &amp; Culture
-/sports — All sports (NFL, NBA, MLB, NHL, Golf, Tennis, World Cup, College)
-/all — Every category (including politics, crypto, etc.)
+/sports — All sports combined
+/all — Every category (sports + politics, crypto, etc.)
 
 <b>Utility</b>
 /reset — Clear alert history so all markets can be re-sent
 /help — Show this message
 
-<b>Tip:</b> You can also just type <b>nfl</b>, <b>nba</b>, <b>world cup</b>, <b>politics</b>, etc.
+<b>Tip:</b> You can also just type <b>nfl</b>, <b>nba</b>, <b>world cup</b>, etc.
 
 Auto-scan runs every <b>4 hours</b> and alerts you only when new markets appear.`;
 
@@ -131,10 +130,16 @@ async function fetchAndSend(chatId, categoryKey) {
 
   await bot.sendMessage(chatId, `🔍 Scanning Polymarket${isSports ? ' — SPORTS' : category ? ` — ${label}` : ' (all markets)'}…`);
 
+  // /all shows every category; everything else is sports-only
+  const isAll      = categoryKey === 'all';
+  const sportsOnly = !isAll;
+
+  // All commands use the combined weekly + monthly pool
+  const periods = ['weekly', 'monthly'];
+
   let markets;
   try {
-    // /sports fetches everything then filters client-side to sports categories only
-    markets = await getFilteredMarkets(isSports ? null : category);
+    markets = await getFilteredMarkets(isSports ? null : category, { sportsOnly, periods });
     if (isSports) {
       markets = markets.filter((m) => SPORTS_CATEGORIES.has(m.category));
     }
@@ -211,7 +216,7 @@ cron.schedule('0 */4 * * *', async () => {
 
   let markets;
   try {
-    markets = await getFilteredMarkets(null);
+    markets = await getFilteredMarkets(null, { sportsOnly: true, periods: ['weekly', 'monthly'] });
   } catch (err) {
     console.error('[cron] fetch error:', err.message);
     return;
