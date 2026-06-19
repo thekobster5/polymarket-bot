@@ -229,8 +229,8 @@ async function enrichWithMarketDetails(groups, sportsOnly = true) {
         if (!market) continue;
         question  = market.question ?? '';
         endDate   = endDate ?? market.endDate ?? market.end_date_iso ?? null;
-        slug      = slug  || market.slug ?? '';
-        eventSlug = eventSlug || market.events?.[0]?.slug ?? slug;
+        slug      = slug  || market.slug || '';
+        eventSlug = eventSlug || market.events?.[0]?.slug || slug;
       } catch (err) {
         console.warn(`[polymarket] GAMMA fallback failed for ${group.conditionId}: ${err.message}`);
         continue;
