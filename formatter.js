@@ -87,19 +87,36 @@ function sourceTag(market) {
 
 function formatMarket(market) {
   // market.price is the field set by polymarket.js (was incorrectly currentPrice before)
-  const p       = market.price ?? market.currentPrice ?? 0;
-  const odds    = toAmericanOdds(p);
+  const p        = market.price ?? market.currentPrice ?? 0;
+  const odds     = toAmericanOdds(p);
   const pricePct = Number(p * 100).toFixed(1);
-  const avgSize = `$${Number(market.avgPositionSize).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
-  const appSlug = market.slug || market.conditionId;
-  const webSlug = market.eventSlug || market.slug || market.conditionId;
+  const avgSize  = `$${Number(market.avgPositionSize).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+  const appSlug  = market.slug || market.conditionId;
+  const webSlug  = market.eventSlug || market.slug || market.conditionId;
+
+  // Win rate line
+  const winRateLine = (() => {
+    if (market.avgWinRate == null) return null;
+    const pct  = Math.round(market.avgWinRate * 100);
+    const n    = market.tradersWithWinRate ?? 0;
+    const tot  = market.traderCount;
+    if (n === tot) return `🎯 Avg win rate: <b>${pct}%</b> (${n} traders, 10+ resolved trades each)`;
+    return `🎯 Avg win rate: <b>${pct}%</b> (${n} of ${tot} traders had sufficient data)`;
+  })();
+
+  // Leaderboard rank line
+  const rankLine = market.avgLeaderboardRank != null
+    ? `📊 Avg leaderboard rank: <b>#${market.avgLeaderboardRank}</b> (top traders by P/L)`
+    : null;
 
   return [
     `📌 <b>${esc(market.question)}</b>`,
     `👥 ${sourceTag(market)}  |  avg position: <b>${avgSize}</b>`,
-    `📊 Holding: <b>${esc(market.outcome)}</b>  |  Price: ${pricePct}¢  |  Odds: <b>${odds}</b>`,
+    `📈 Holding: <b>${esc(market.outcome)}</b>  |  Price: ${pricePct}¢  |  Odds: <b>${odds}</b>`,
+    rankLine,
+    winRateLine,
     `🔗 <a href="polymarket://market/${appSlug}">Open in App</a>  ·  <a href="https://polymarket.com/event/${webSlug}">View on Web</a>`,
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 // Main export — takes array of market objects from getFilteredMarkets()

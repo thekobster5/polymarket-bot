@@ -29,6 +29,14 @@ const SCAN_TIMEOUT_MS = 45_000;
 // Filters out season-long futures like "Super Bowl winner" while keeping this week's games.
 const MAX_DAYS_UNTIL_RESOLUTION = 30;
 
+// Win rate: require at least this many resolved trades to report a win rate.
+// Traders below this threshold are shown as "insufficient data".
+const MIN_RESOLVED_TRADES = 10;
+
+// Optional win rate floor: set > 0 (e.g. 0.55) to hide groups where avg win rate is below
+// the threshold. 0 = off (show everything regardless of win rate).
+const MIN_WIN_RATE_THRESHOLD = 0;
+
 const NOW_UNIX = () => Math.floor(Date.now() / 1000);
 const sleep    = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -45,6 +53,40 @@ async function get(url) {
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} — ${url}`);
   return res.json();
+}
+
+// Computes win rate for one wallet from its activity records.
+// Win/loss is determined per conditionId: net P/L > 0 = WIN, ≤ 0 = LOSS.
+// Open positions (still held) are excluded so they don't inflate loss counts.
+function computeWinRate(activity, openConditionIds) {
+  const byMarket = new Map();
+
+  for (const rec of activity) {
+    const cid = rec.conditionId;
+    if (!cid) continue;
+    if (!byMarket.has(cid)) byMarket.set(cid, { totalIn: 0, totalOut: 0 });
+    const m   = byMarket.get(cid);
+    const usd = parseFloat(rec.usdcSize ?? 0);
+    if (rec.type === 'TRADE'  && rec.side === 'BUY')  m.totalIn  += usd;
+    if (rec.type === 'TRADE'  && rec.side === 'SELL') m.totalOut += usd;
+    if (rec.type === 'REDEEM')                         m.totalOut += usd;
+  }
+
+  let wins = 0, losses = 0;
+  for (const [cid, { totalIn, totalOut }] of byMarket) {
+    if (openConditionIds.has(cid)) continue;  // still open — don't count yet
+    if (totalIn === 0) continue;              // no buys (rebates only, etc.)
+    if (totalOut > totalIn) wins++;
+    else losses++;
+  }
+
+  const resolvedTradeCount = wins + losses;
+  return {
+    winRate:            resolvedTradeCount >= MIN_RESOLVED_TRADES ? wins / resolvedTradeCount : null,
+    wins,
+    losses,
+    resolvedTradeCount,
+  };
 }
 
 export function inferCategory(question = '') {
@@ -107,12 +149,20 @@ async function getTopTraderWallets(period = null) {
 }
 
 async function fetchCombinedWallets(periods = ['weekly', 'monthly']) {
-  const weeklySet  = new Set();
-  const monthlySet = new Set();
+  const weeklySet   = new Set();
+  const monthlySet  = new Set();
+  const walletRanks = new Map(); // wallet → best rank position (1 = top of leaderboard)
 
   const tryFetch = async (period, targetSet) => {
     try {
-      (await getTopTraderWallets(period)).forEach(a => targetSet.add(a));
+      const wallets = await getTopTraderWallets(period);
+      wallets.forEach((addr, i) => {
+        targetSet.add(addr);
+        const rank = i + 1;
+        if (!walletRanks.has(addr) || rank < walletRanks.get(addr)) {
+          walletRanks.set(addr, rank);
+        }
+      });
     } catch (err) {
       console.warn(`[polymarket] ${period} leaderboard failed: ${err.message}`);
     }
@@ -123,20 +173,23 @@ async function fetchCombinedWallets(periods = ['weekly', 'monthly']) {
 
   if (weeklySet.size === 0 && monthlySet.size === 0) {
     console.warn('[polymarket] period fetches yielded nothing — falling back to all-time leaderboard');
-    (await getTopTraderWallets(null)).forEach(a => weeklySet.add(a));
+    (await getTopTraderWallets(null)).forEach((a, i) => {
+      weeklySet.add(a);
+      walletRanks.set(a, i + 1);
+    });
   }
 
   const combined = [...new Set([...weeklySet, ...monthlySet])];
   const overlap  = [...weeklySet].filter(a => monthlySet.has(a)).length;
   console.log(`[polymarket] combined pool: ${combined.length} unique wallets (${weeklySet.size} weekly, ${monthlySet.size} monthly, ${overlap} in both)`);
-  return { wallets: combined, weeklySet, monthlySet };
+  return { wallets: combined, weeklySet, monthlySet, walletRanks };
 }
 
 // ── Step 2: fetch positions in parallel batches ───────────────────────────────
 // The /positions API already returns title, endDate, slug, eventSlug, curPrice —
 // we capture everything here so no downstream GAMMA calls are needed.
 
-async function getAllPositions(wallets, weeklySet = new Set(), monthlySet = new Set()) {
+async function getAllPositions(wallets, weeklySet = new Set(), monthlySet = new Set(), walletRanks = new Map()) {
   const all = [];
 
   for (let i = 0; i < wallets.length; i += POSITION_BATCH_SIZE) {
@@ -144,17 +197,30 @@ async function getAllPositions(wallets, weeklySet = new Set(), monthlySet = new 
 
     const batchResults = await Promise.all(batch.map(async (wallet) => {
       try {
-        const data = await get(`${DATA_API}/positions?user=${wallet}&limit=500`);
-        return (Array.isArray(data) ? data : [])
-          .filter(p => p.conditionId && p.outcome)
-          .map(p => ({
-            wallet,
-            ...p,
-            isWeekly:  weeklySet.has(wallet),
-            isMonthly: monthlySet.has(wallet),
-          }));
+        // Fetch positions and activity in parallel — no extra round-trips.
+        const [posData, actData] = await Promise.all([
+          get(`${DATA_API}/positions?user=${wallet}&limit=500`),
+          get(`${DATA_API}/activity?user=${wallet}&limit=500`),
+        ]);
+
+        const positions = (Array.isArray(posData) ? posData : [])
+          .filter(p => p.conditionId && p.outcome);
+        const activity  = Array.isArray(actData) ? actData : [];
+
+        const openConditionIds = new Set(positions.map(p => p.conditionId));
+        const { winRate, resolvedTradeCount } = computeWinRate(activity, openConditionIds);
+
+        return positions.map(p => ({
+          wallet,
+          ...p,
+          isWeekly:           weeklySet.has(wallet),
+          isMonthly:          monthlySet.has(wallet),
+          leaderboardRank:    walletRanks.get(wallet) ?? null,
+          winRate,
+          resolvedTradeCount,
+        }));
       } catch (err) {
-        console.warn(`[polymarket] skip positions ${wallet}: ${err.message}`);
+        console.warn(`[polymarket] skip ${wallet}: ${err.message}`);
         return [];
       }
     }));
@@ -188,12 +254,15 @@ function groupPositions(positions) {
       });
     }
     map.get(key).traders.push({
-      wallet:       pos.wallet,
-      size:         parseFloat(pos.size         ?? 0),
-      currentValue: parseFloat(pos.currentValue  ?? 0),
-      curPrice:     parseFloat(pos.curPrice      ?? 0),
-      isWeekly:     pos.isWeekly  ?? false,
-      isMonthly:    pos.isMonthly ?? false,
+      wallet:             pos.wallet,
+      size:               parseFloat(pos.size        ?? 0),
+      currentValue:       parseFloat(pos.currentValue ?? 0),
+      curPrice:           parseFloat(pos.curPrice     ?? 0),
+      isWeekly:           pos.isWeekly        ?? false,
+      isMonthly:          pos.isMonthly       ?? false,
+      leaderboardRank:    pos.leaderboardRank ?? null,
+      winRate:            pos.winRate         ?? null,
+      resolvedTradeCount: pos.resolvedTradeCount ?? 0,
     });
   }
 
@@ -264,20 +333,38 @@ async function enrichWithMarketDetails(groups, sportsOnly = true) {
     const monthlyCount = group.traders.filter(t => t.isMonthly).length;
     const bothCount    = group.traders.filter(t => t.isWeekly && t.isMonthly).length;
 
+    // Win rate: average over traders with sufficient resolved-trade history.
+    const tradersWithWinRate = group.traders.filter(t => t.winRate !== null);
+    const avgWinRate = tradersWithWinRate.length > 0
+      ? tradersWithWinRate.reduce((s, t) => s + t.winRate, 0) / tradersWithWinRate.length
+      : null;
+
+    // Optional win rate floor — skip group if avg falls below threshold.
+    if (MIN_WIN_RATE_THRESHOLD > 0 && (avgWinRate === null || avgWinRate < MIN_WIN_RATE_THRESHOLD)) continue;
+
+    // Leaderboard rank: average rank of traders in this group (lower = better).
+    const tradersWithRank = group.traders.filter(t => t.leaderboardRank !== null);
+    const avgLeaderboardRank = tradersWithRank.length > 0
+      ? Math.round(tradersWithRank.reduce((s, t) => s + t.leaderboardRank, 0) / tradersWithRank.length)
+      : null;
+
     results.push({
-      conditionId:     group.conditionId,
+      conditionId:         group.conditionId,
       question,
-      traderCount:     group.traders.length,
-      outcome:         group.outcome,
-      avgPositionSize: group.traders.reduce((s, t) => s + t.currentValue, 0) / group.traders.length,
+      traderCount:         group.traders.length,
+      outcome:             group.outcome,
+      avgPositionSize:     group.traders.reduce((s, t) => s + t.currentValue, 0) / group.traders.length,
       price,
       slug,
       eventSlug,
-      endDate:         endDate ?? '',
+      endDate:             endDate ?? '',
       category,
       weeklyCount,
       monthlyCount,
       bothCount,
+      avgWinRate,
+      tradersWithWinRate:  tradersWithWinRate.length,
+      avgLeaderboardRank,
     });
   }
 
@@ -298,10 +385,10 @@ export async function getTopTraders(period = null) {
 // ── Main export ───────────────────────────────────────────────────────────────
 
 async function _pipeline(categoryFilter, { sportsOnly, periods }) {
-  const { wallets, weeklySet, monthlySet } = await fetchCombinedWallets(periods);
+  const { wallets, weeklySet, monthlySet, walletRanks } = await fetchCombinedWallets(periods);
   if (!wallets.length) { console.log('[polymarket] No wallets found'); return []; }
 
-  const positions = await getAllPositions(wallets, weeklySet, monthlySet);
+  const positions = await getAllPositions(wallets, weeklySet, monthlySet, walletRanks);
   if (!positions.length) { console.log('[polymarket] No open positions found'); return []; }
 
   const groups = groupPositions(positions);
