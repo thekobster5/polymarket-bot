@@ -27,9 +27,9 @@ const COMMAND_CATEGORY = {
   nhl:      'nhl',
   golf:     'golf',
   tennis:   'tennis',
-  worldcup: 'world cup',
-  cfb:      'college football',
-  cbb:      'college basketball',
+  worldcup: 'worldcup',
+  cfb:      'ncaa',
+  cbb:      'ncaa',
   other:    'other',
   all:      null,
 };
@@ -38,7 +38,6 @@ const COMMAND_CATEGORY = {
 const SPORTS_CATEGORIES = new Set([
   'nfl', 'nba', 'mlb', 'nhl', 'worldcup', 'soccer',
   'golf', 'tennis', 'mma', 'ncaa',
-  'college football', 'college basketball',
 ]);
 
 // Plain-text triggers → command key
