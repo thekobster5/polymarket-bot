@@ -5,15 +5,28 @@ const LEADERBOARD_URL = 'https://polymarket.com/leaderboard';
 const DATA_API        = 'https://data-api.polymarket.com';
 const GAMMA_API       = 'https://gamma-api.polymarket.com';
 
-const DELAY_MS = 300;
-const NOW_UNIX = () => Math.floor(Date.now() / 1000);
-const sleep    = (ms) => new Promise((r) => setTimeout(r, ms));
+// ── Config ────────────────────────────────────────────────────────────────────
 
 // Odds filter: skip markets where the favorite is stronger than this threshold.
 // -200 → implied probability 200/(200+100) = 0.6667.
 // Raise toward 0 to allow heavier favorites; lower toward -100 for longer odds only.
-const MAX_FAVORITE_ODDS = -200;
-const MAX_PRICE = Math.abs(MAX_FAVORITE_ODDS) / (Math.abs(MAX_FAVORITE_ODDS) + 100);
+const MAX_FAVORITE_ODDS  = -200;
+const MAX_PRICE          = Math.abs(MAX_FAVORITE_ODDS) / (Math.abs(MAX_FAVORITE_ODDS) + 100);
+
+// Position fetching: parallel batches keep total time under ~10s for 72 wallets.
+const POSITION_BATCH_SIZE = 5;
+const POSITION_BATCH_GAP  = 200;  // ms between batches
+
+// GAMMA is now only a fallback for positions missing a title field (rare).
+// Hard cap so a bad data set can't trigger hundreds of slow GAMMA calls.
+const GAMMA_DELAY_MS    = 300;
+const GAMMA_LOOKUP_CAP  = 100;
+
+// Hard wall on total scan time. Returns [] if exceeded rather than hanging.
+const SCAN_TIMEOUT_MS = 45_000;
+
+const NOW_UNIX = () => Math.floor(Date.now() / 1000);
+const sleep    = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const SPORTS_CATEGORIES = new Set([
   'nfl', 'nba', 'mlb', 'nhl', 'worldcup', 'soccer',
@@ -48,16 +61,15 @@ export function inferCategory(question = '') {
   return 'other';
 }
 
-// ── Step 1: fetch leaderboard wallets for a single period ─────────────────────
-// period: null = all-time (HTML default), 'weekly', 'monthly'
+// ── Step 1: leaderboard wallet fetching ──────────────────────────────────────
 
 async function getTopTraderWallets(period = null) {
   const periodParam = period ? `&window=${period}` : '';
 
   // Primary: data-api JSON endpoint
   try {
-    const data = await get(`${DATA_API}/leaderboard?limit=100${periodParam}`);
-    const arr  = Array.isArray(data) ? data : (data?.data ?? data?.leaderboard ?? []);
+    const data  = await get(`${DATA_API}/leaderboard?limit=100${periodParam}`);
+    const arr   = Array.isArray(data) ? data : (data?.data ?? data?.leaderboard ?? []);
     const addrs = arr
       .map(u => (u.address ?? u.proxyWallet ?? u.wallet ?? '').toLowerCase())
       .filter(a => /^0x[a-f0-9]{40}$/.test(a));
@@ -78,21 +90,17 @@ async function getTopTraderWallets(period = null) {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
     });
     html = await res.text();
-  } catch (err) {
+  } catch {
     throw new Error('Polymarket leaderboard unavailable, try again later.');
   }
 
   const matches = html.match(/0x[a-fA-F0-9]{40}/g) ?? [];
   const unique  = [...new Set(matches.map(a => a.toLowerCase()))].slice(0, 100);
-
   if (unique.length === 0) throw new Error('Polymarket leaderboard returned no wallet addresses.');
 
   console.log(`[polymarket] ${unique.length} wallets from leaderboard HTML (period=${period ?? 'all'})`);
   return unique;
 }
-
-// ── Fetch and merge multiple leaderboard periods ───────────────────────────────
-// Returns: { wallets: string[], weeklySet: Set, monthlySet: Set }
 
 async function fetchCombinedWallets(periods = ['weekly', 'monthly']) {
   const weeklySet  = new Set();
@@ -100,8 +108,7 @@ async function fetchCombinedWallets(periods = ['weekly', 'monthly']) {
 
   const tryFetch = async (period, targetSet) => {
     try {
-      const list = await getTopTraderWallets(period);
-      list.forEach(a => targetSet.add(a));
+      (await getTopTraderWallets(period)).forEach(a => targetSet.add(a));
     } catch (err) {
       console.warn(`[polymarket] ${period} leaderboard failed: ${err.message}`);
     }
@@ -110,56 +117,55 @@ async function fetchCombinedWallets(periods = ['weekly', 'monthly']) {
   if (periods.includes('weekly'))  await tryFetch('weekly',  weeklySet);
   if (periods.includes('monthly')) await tryFetch('monthly', monthlySet);
 
-  // Both failed or periods list is empty — fall back to all-time HTML
   if (weeklySet.size === 0 && monthlySet.size === 0) {
     console.warn('[polymarket] period fetches yielded nothing — falling back to all-time leaderboard');
-    const all = await getTopTraderWallets(null);
-    all.forEach(a => weeklySet.add(a));
+    (await getTopTraderWallets(null)).forEach(a => weeklySet.add(a));
   }
 
   const combined = [...new Set([...weeklySet, ...monthlySet])];
   const overlap  = [...weeklySet].filter(a => monthlySet.has(a)).length;
-  console.log(
-    `[polymarket] combined pool: ${combined.length} unique wallets` +
-    ` (${weeklySet.size} weekly, ${monthlySet.size} monthly, ${overlap} in both)`
-  );
+  console.log(`[polymarket] combined pool: ${combined.length} unique wallets (${weeklySet.size} weekly, ${monthlySet.size} monthly, ${overlap} in both)`);
   return { wallets: combined, weeklySet, monthlySet };
 }
 
-// ── Step 2: fetch open positions and tag each with leaderboard source ──────────
+// ── Step 2: fetch positions in parallel batches ───────────────────────────────
+// The /positions API already returns title, endDate, slug, eventSlug, curPrice —
+// we capture everything here so no downstream GAMMA calls are needed.
 
 async function getAllPositions(wallets, weeklySet = new Set(), monthlySet = new Set()) {
   const all = [];
 
-  for (const wallet of wallets) {
-    await sleep(DELAY_MS);
+  for (let i = 0; i < wallets.length; i += POSITION_BATCH_SIZE) {
+    const batch = wallets.slice(i, i + POSITION_BATCH_SIZE);
 
-    let positions;
-    try {
-      positions = await get(`${DATA_API}/positions?user=${wallet}&limit=500`);
-      if (!Array.isArray(positions)) positions = [];
-    } catch (err) {
-      console.warn(`[polymarket] skip positions ${wallet}: ${err.message}`);
-      continue;
-    }
-
-    for (const pos of positions) {
-      if (pos.conditionId && pos.outcome) {
-        all.push({
-          wallet,
-          ...pos,
-          isWeekly:  weeklySet.has(wallet),
-          isMonthly: monthlySet.has(wallet),
-        });
+    const batchResults = await Promise.all(batch.map(async (wallet) => {
+      try {
+        const data = await get(`${DATA_API}/positions?user=${wallet}&limit=500`);
+        return (Array.isArray(data) ? data : [])
+          .filter(p => p.conditionId && p.outcome)
+          .map(p => ({
+            wallet,
+            ...p,
+            isWeekly:  weeklySet.has(wallet),
+            isMonthly: monthlySet.has(wallet),
+          }));
+      } catch (err) {
+        console.warn(`[polymarket] skip positions ${wallet}: ${err.message}`);
+        return [];
       }
-    }
+    }));
+
+    batchResults.forEach(r => all.push(...r));
+    if (i + POSITION_BATCH_SIZE < wallets.length) await sleep(POSITION_BATCH_GAP);
   }
 
   console.log(`[polymarket] ${all.length} total open positions`);
   return all;
 }
 
-// ── Step 3: group by conditionId:outcome; keep groups with 3+ traders ─────────
+// ── Step 3: group by conditionId:outcome; keep 3+ traders within MAX_PRICE ───
+// Market metadata (title, endDate, slug, eventSlug) is stored on the group
+// from the first position — same conditionId means same market, same values.
 
 function groupPositions(positions) {
   const map = new Map();
@@ -167,7 +173,15 @@ function groupPositions(positions) {
   for (const pos of positions) {
     const key = `${pos.conditionId}:${pos.outcome}`;
     if (!map.has(key)) {
-      map.set(key, { conditionId: pos.conditionId, outcome: pos.outcome, traders: [] });
+      map.set(key, {
+        conditionId: pos.conditionId,
+        outcome:     pos.outcome,
+        title:       pos.title     ?? '',
+        endDate:     pos.endDate   ?? null,
+        slug:        pos.slug      ?? '',
+        eventSlug:   pos.eventSlug ?? '',
+        traders:     [],
+      });
     }
     map.get(key).traders.push({
       wallet:       pos.wallet,
@@ -188,69 +202,70 @@ function groupPositions(positions) {
   });
 }
 
-// ── Step 4: fetch market details, filter sports, verify open ──────────────────
+// ── Step 4: classify, filter sports + end-date, build result objects ──────────
+// Uses position data for everything. GAMMA is only called as a fallback when
+// a position is missing its title field (unusual), capped at GAMMA_LOOKUP_CAP.
 
 async function enrichWithMarketDetails(groups, sportsOnly = true) {
-  const now     = Date.now();
+  const now = Date.now();
   const results = [];
+  let gammaCallCount = 0;
 
   for (const group of groups) {
-    await sleep(DELAY_MS);
+    let { title: question, endDate, slug, eventSlug } = group;
 
-    let markets;
-    try {
-      markets = await get(`${GAMMA_API}/markets?conditionId=${group.conditionId}`);
-      if (!Array.isArray(markets)) markets = markets?.value ?? [];
-    } catch (err) {
-      console.warn(`[polymarket] skip market ${group.conditionId}: ${err.message}`);
-      continue;
+    // GAMMA fallback: only if position had no title (and we haven't hit the cap)
+    if (!question) {
+      if (gammaCallCount >= GAMMA_LOOKUP_CAP) {
+        console.warn(`[polymarket] GAMMA cap (${GAMMA_LOOKUP_CAP}) reached — skipping ${group.conditionId}`);
+        continue;
+      }
+      await sleep(GAMMA_DELAY_MS);
+      gammaCallCount++;
+      try {
+        const data   = await get(`${GAMMA_API}/markets?conditionId=${group.conditionId}`);
+        const arr    = Array.isArray(data) ? data : (data?.value ?? []);
+        const market = arr[0];
+        if (!market) continue;
+        question  = market.question ?? '';
+        endDate   = endDate ?? market.endDate ?? market.end_date_iso ?? null;
+        slug      = slug  || market.slug ?? '';
+        eventSlug = eventSlug || market.events?.[0]?.slug ?? slug;
+      } catch (err) {
+        console.warn(`[polymarket] GAMMA fallback failed for ${group.conditionId}: ${err.message}`);
+        continue;
+      }
     }
 
-    const market = markets[0];
-    if (!market) continue;
+    if (!question) continue;
 
-    const question = market.question ?? '';
     const category = inferCategory(question);
-
     if (sportsOnly && !SPORTS_CATEGORIES.has(category)) continue;
 
-    const endDate = market.endDate ?? market.end_date_iso ?? null;
+    // End-date check using position data
     if (endDate) {
       const suffix = endDate.length === 10 ? 'T23:59:59Z' : '';
       if (new Date(endDate + suffix).getTime() <= now) continue;
     }
 
-    let price;
-    try {
-      const prices   = JSON.parse(market.outcomePrices ?? '[]').map(Number);
-      const outcomes = JSON.parse(market.outcomes      ?? '["Yes","No"]');
-      const idx      = outcomes.findIndex((o) => o === group.outcome);
-      price          = idx >= 0 ? prices[idx] : null;
-    } catch {
-      price = null;
-    }
-
-    if (price == null) {
-      const p = group.traders.map((t) => t.curPrice).filter((p) => p > 0.02);
-      price   = p.length ? p.reduce((a, b) => a + b, 0) / p.length : null;
-    }
-
+    // Price from position curPrice (already pre-filtered in groupPositions)
+    const prices = group.traders.map(t => t.curPrice).filter(p => p > 0.02);
+    const price  = prices.length ? prices.reduce((a, b) => a + b, 0) / prices.length : null;
     if (price == null || price > MAX_PRICE) continue;
 
-    // Exact source breakdown so formatter can compute exclusive counts correctly
     const weeklyCount  = group.traders.filter(t => t.isWeekly).length;
     const monthlyCount = group.traders.filter(t => t.isMonthly).length;
     const bothCount    = group.traders.filter(t => t.isWeekly && t.isMonthly).length;
 
     results.push({
-      conditionId:     group.conditionId,             // needed for dedup + seen-markets
+      conditionId:     group.conditionId,
       question,
       traderCount:     group.traders.length,
       outcome:         group.outcome,
       avgPositionSize: group.traders.reduce((s, t) => s + t.currentValue, 0) / group.traders.length,
       price,
-      slug:            market.slug ?? '',
-      eventSlug:       market.events?.[0]?.slug ?? market.slug ?? '',
+      slug,
+      eventSlug,
       endDate:         endDate ?? '',
       category,
       weeklyCount,
@@ -259,48 +274,65 @@ async function enrichWithMarketDetails(groups, sportsOnly = true) {
     });
   }
 
+  const gammaMsg = gammaCallCount > 0
+    ? `${gammaCallCount} GAMMA fallback call(s) for positions missing title`
+    : '0 GAMMA calls — all data from positions API';
+  console.log(`[polymarket] enrichment done: ${results.length} markets (${gammaMsg})`);
+
   return results;
 }
 
-// ── Public: get raw wallet list for a period (used by debug / external callers)
+// ── Public helpers ────────────────────────────────────────────────────────────
 
 export async function getTopTraders(period = null) {
   return getTopTraderWallets(period);
 }
 
 // ── Main export ───────────────────────────────────────────────────────────────
-// periods:    which leaderboards to combine. Default: ['weekly', 'monthly']
-// sportsOnly: true = only sports categories; false = all (used by /all command)
 
-export async function getFilteredMarkets(
-  categoryFilter = null,
-  { sportsOnly = true, periods = ['weekly', 'monthly'] } = {}
-) {
+async function _pipeline(categoryFilter, { sportsOnly, periods }) {
   const { wallets, weeklySet, monthlySet } = await fetchCombinedWallets(periods);
-
-  if (wallets.length === 0) {
-    console.log('[polymarket] No wallets found');
-    return [];
-  }
+  if (!wallets.length) { console.log('[polymarket] No wallets found'); return []; }
 
   const positions = await getAllPositions(wallets, weeklySet, monthlySet);
-  if (positions.length === 0) {
-    console.log('[polymarket] No open positions found');
-    return [];
-  }
+  if (!positions.length) { console.log('[polymarket] No open positions found'); return []; }
 
   const groups = groupPositions(positions);
-  console.log(`[polymarket] ${groups.length} market groups with 3+ traders, price ≤ ${MAX_PRICE.toFixed(4)} (odds ${MAX_FAVORITE_ODDS})`);
+  console.log(`[polymarket] ${groups.length} groups with 3+ traders, avg price ≤ ${MAX_PRICE.toFixed(4)} (${MAX_FAVORITE_ODDS} odds)`);
 
   let results = await enrichWithMarketDetails(groups, sportsOnly);
 
   if (categoryFilter) {
-    results = results.filter((m) =>
-      m.category.toLowerCase().includes(categoryFilter.toLowerCase())
-    );
+    results = results.filter(m => m.category.toLowerCase().includes(categoryFilter.toLowerCase()));
   }
 
   results.sort((a, b) => b.traderCount - a.traderCount);
   console.log(`[polymarket] ${results.length} markets returned`);
   return results;
+}
+
+export async function getFilteredMarkets(
+  categoryFilter = null,
+  { sportsOnly = true, periods = ['weekly', 'monthly'] } = {}
+) {
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(
+      () => reject(new Error('SCAN_TIMEOUT')),
+      SCAN_TIMEOUT_MS
+    );
+  });
+
+  try {
+    const result = await Promise.race([_pipeline(categoryFilter, { sportsOnly, periods }), timeout]);
+    clearTimeout(timeoutId);
+    return result;
+  } catch (err) {
+    clearTimeout(timeoutId);
+    if (err.message === 'SCAN_TIMEOUT') {
+      console.warn(`[polymarket] Scan exceeded ${SCAN_TIMEOUT_MS / 1000}s hard limit — returning empty`);
+      return [];
+    }
+    throw err;
+  }
 }
